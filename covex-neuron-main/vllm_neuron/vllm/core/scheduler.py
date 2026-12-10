@@ -1323,8 +1323,17 @@ class NeuronScheduler(Scheduler):
         while self.waiting:
             self.holdback_queue.append(self.waiting.popleft())
 
+        # Decide the KV-admission hold once, right after Step 1 and before any
+        # reordering: _hold_blocked_prefill() compares holdback_queue[0] with the
+        # head recorded when the prompt failed admission (and advances its hold
+        # counter), so it must see the queue in that same order. Reordering first
+        # could move another prompt to the head, clear the hold spuriously and
+        # re-run the hidden-decode prefill step that cannot get KV blocks.
+        hold_prefills = self.kv_cache_overcommit and self._hold_blocked_prefill()
+
         # Length-aware admission ordering (Opt 9): prefer waiting prompts in the
         # same decode_context_length_bucket tier as the currently running decodes.
+        # Skipped while a blocked prompt is held so it keeps its place at the head.
         if (
             not hold_prefills
             and self.enable_length_aware_batching
@@ -1345,7 +1354,6 @@ class NeuronScheduler(Scheduler):
             self.holdback_queue = deque(req for _, req in reordered)
 
         # Step 2: Selectively restore based on can_schedule()
-        hold_prefills = self.kv_cache_overcommit and self._hold_blocked_prefill()
         if not hold_prefills and self.enable_srpt_prefill and len(self.holdback_queue) > 1:
             self._select_srpt_from_holdback()
         else:

@@ -141,6 +141,7 @@ def _make_minimal_scheduler(
     )
     sched.max_num_scheduled_tokens = max_batched_tokens
     sched.max_num_running_reqs = 32
+    sched.max_num_seqs = 32  # read by at_capacity; __init__ sets it from scheduler_config
     sched.max_prefills_per_batch = 1
     sched.waiting = deque()
     sched.holdback_queue = deque()
@@ -154,6 +155,13 @@ def _make_minimal_scheduler(
     sched._max_kv_concurrent = 32
     sched._skip_decode_holdback = False
     sched._pure_producer = False
+    # Wave 2 (Opt 8 & 9) knobs, at their NeuronConfig defaults (off); tests opt in.
+    sched.enable_prefill_ride_along = False
+    sched.ride_along_token_ceiling = 128
+    sched.min_ride_along_tokens = 16
+    sched.enable_length_aware_batching = False
+    sched._active_ride_along_step = False
+    sched._decode_ctx_buckets = []
     sched.max_jump_forward_tokens = 0
     sched._state = None
     sched.log_stats = False
@@ -223,6 +231,75 @@ def test_scheduler_stall_budget_p90_mid_chunked_prefill_interleave():
     sched.schedule()
     sched.schedule()
     assert step_log == [("prefill", 8192), ("prefill", 8192)]
+
+
+def _make_length_aware_hold_scheduler(blocked_head: str | None):
+    """One tier-0 decode running; waiting = [big (tier 1), small (tier 0)].
+
+    Length-aware batching (Opt 9) alone would move ``small`` ahead of ``big``.
+    """
+    sched = _make_minimal_scheduler(q=0.10)
+    sched.kv_cache_overcommit = True
+    sched.enable_length_aware_batching = True
+    sched._decode_ctx_buckets = [1000, 10000]
+    free_blocks = 10
+    sched.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: free_blocks)
+    )
+    dec = _DummyReq("dec-0", prompt_tokens=100, computed_tokens=100)
+    big = _DummyReq("big", prompt_tokens=5000)
+    small = _DummyReq("small", prompt_tokens=50)
+    sched.running = [dec]
+    sched.waiting = deque([big, small])
+    sched.requests = {r.request_id: r for r in (dec, big, small)}
+    if blocked_head is not None:
+        # ``big`` failed KV admission last step; no blocks have been freed since.
+        sched._blocked_prefill = (free_blocks, blocked_head, 0)
+
+    observed = {}
+
+    def fake_base(throttle_prefills=False):
+        observed["running_ids"] = [r.request_id for r in sched.running]
+        observed["waiting_ids"] = [r.request_id for r in sched.waiting]
+        # Decode step: one token per running request. Prefill step: the head
+        # prompt is admitted and fits in KV.
+        scheduled = {r.request_id: 1 for r in sched.running}
+        if not sched.running and sched.waiting:
+            head = sched.waiting[0]
+            scheduled = {head.request_id: head.num_prompt_tokens}
+        return SimpleNamespace(
+            scheduled_new_reqs=[],
+            total_num_scheduled_tokens=sum(scheduled.values()),
+            num_scheduled_tokens=scheduled,
+        )
+
+    sched._call_base_schedule = fake_base
+    return sched, observed
+
+
+def test_scheduler_held_blocked_prefill_is_not_reordered_by_length_aware_batching():
+    """Regression: the KV-admission hold is decided on the un-reordered queue.
+
+    A blocked head must stay held (decode-only step, hold counter advanced once)
+    instead of the length-aware reorder swapping the head and clearing the hold.
+    """
+    sched, observed = _make_length_aware_hold_scheduler(blocked_head="big")
+    sched.schedule()
+
+    assert observed["running_ids"] == ["dec-0"]  # decodes keep running
+    assert observed["waiting_ids"] == []  # no prompt admitted while held
+    assert sched._blocked_prefill == (10, "big", 1)  # still held, counted once
+    assert [r.request_id for r in sched.waiting] == ["big", "small"]  # order kept
+
+
+def test_scheduler_length_aware_reorder_applies_when_not_held():
+    """Without a held prompt, Opt 9 still reorders admission by context tier."""
+    sched, observed = _make_length_aware_hold_scheduler(blocked_head=None)
+    sched.schedule()
+
+    assert observed["running_ids"] == []  # 3.2 prefill step hides the decode
+    assert observed["waiting_ids"] == ["small", "big"]  # same-tier prompt first
+    assert sched._blocked_prefill is None
 
 
 def test_scheduler_srpt_with_aging_and_equal_tail():

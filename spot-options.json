@@ -1,0 +1,6 @@
+{
+    "SpotOptions":  {
+                        "SpotInstanceType":  "one-time"
+                    },
+    "MarketType":  "spot"
+}

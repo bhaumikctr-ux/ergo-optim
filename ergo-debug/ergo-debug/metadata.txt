@@ -1,0 +1,4 @@
+Trace source: /opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0/lib/python3.14/site-packages/libtorch_neuronx_lite/compile/parallel_trace.py
+Repository commit: dadd9ed7429707df279f4d1294b92e7907847d0f
+Repository status:
+?? contrib/models/ergo/ergo_neuron.egg-info/

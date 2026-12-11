@@ -121,8 +121,8 @@ def get_kv_replica_group(tp_group, num_kv_replicas: int, dcp_group=None):
         # group-shape check reads sysfs); it cannot run inside a traced forward.
         raise RuntimeError(
             f"KV-replica group (num_kv_replicas={num_kv_replicas}) was not created "
-            "before tracing. Build it at model construction (ErgoAttention.__init__), "
-            "not in forward."
+            "before tracing. Call model.initialize_runtime_process_groups() after "
+            "exiting the meta device context, not in forward."
         )
 
     ranks = list(tp_group.ranks)

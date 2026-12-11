@@ -234,12 +234,11 @@ class ErgoAttention(nn.Module):
             and self.dcp_size > 1
             and self.sliding_window is None
         )
-        # Opt 5 KV-replica group, created here at model construction: eagerly, on
-        # every rank in the same layer order, after distributed init and before
-        # torch.compile / graph extraction. forward_prefill only reads it; creating
-        # a process group inside a traced forward reaches _check_group_shapes ->
-        # get_instance_family (a sysfs open()) that TorchDynamo cannot trace.
-        self.kv_replica_group = self._init_kv_replica_group()
+        # Opt 5 KV-replica group is initialized post-meta via
+        # ErgoForCausalLM.initialize_runtime_process_groups(), before weight
+        # loading and graph extraction. Never construct process groups under
+        # torch.device("meta") or inside a TorchDynamo-traced forward.
+        self.kv_replica_group = None
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
         )
@@ -289,24 +288,33 @@ class ErgoAttention(nn.Module):
 
     # -- helpers --------------------------------------------------------------
 
-    def _init_kv_replica_group(self):
-        """Return the shared KV-replica group for the KV-group prefill, or None.
-
-        Same static conditions as ``use_kv_group`` in ``forward_prefill``. All
-        eligible layers get the one group cached by ``get_kv_replica_group``
-        (or ``dcp_group`` when it already is that group).
-        """
-        if not (
+    def is_kv_group_prefill_eligible(self) -> bool:
+        """Return True when this layer is statically eligible for KV-group prefill."""
+        return bool(
             envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
             and self.dcp_size == 1
             and self.num_kv_replicas > 1
-        ):
+        )
+
+    def initialize_kv_replica_group(self, kv_replica_group=None):
+        """Assign or initialize the shared KV-replica group outside meta/tracing.
+
+        Idempotent: returns the existing group if already initialized.
+        """
+        if not self.is_kv_group_prefill_eligible():
+            self.kv_replica_group = None
             return None
+        if self.kv_replica_group is not None:
+            return self.kv_replica_group
+        if kv_replica_group is not None:
+            self.kv_replica_group = kv_replica_group
+            return self.kv_replica_group
         from .prefill_comm import get_kv_replica_group
 
-        return get_kv_replica_group(
+        self.kv_replica_group = get_kv_replica_group(
             self.tp_group, self.num_kv_replicas, dcp_group=self.dcp_group
         )
+        return self.kv_replica_group
 
     def _rope(self, position_embeddings):
         cos, sin = position_embeddings
@@ -590,7 +598,6 @@ class ErgoAttention(nn.Module):
 
         use_kv_group = (
             envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
-            and self.kv_replica_group is not None  # built in __init__, never here
             and self.dcp_size == 1
             and self.num_kv_replicas > 1
             and tokens >= 512
@@ -648,6 +655,12 @@ class ErgoAttention(nn.Module):
             self._write_kv(k_o, v_o, slots_owned, bs)
             k = v = None
         elif use_kv_group:
+            if self.kv_replica_group is None:
+                raise RuntimeError(
+                    f"{self.layer_name}: KV-replica group is not initialized. "
+                    "Call model.initialize_runtime_process_groups() after exiting "
+                    "the meta device context and before graph tracing/forward."
+                )
             q, k, v = self._project_qkv_kv_group_prefill(
                 hidden_states, cos, sin, self.kv_replica_group
             )
@@ -1217,6 +1230,32 @@ class ErgoModel(nn.Module):
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
 
+    def initialize_runtime_process_groups(self) -> None:
+        """Pre-create and distribute shared KV-replica groups outside meta/tracing.
+
+        Traverses attention layers in deterministic order, obtains each shared
+        group once, and assigns it to every eligible layer. Idempotent.
+        """
+        from .prefill_comm import get_kv_replica_group
+
+        shared_groups: dict[tuple[int, int, int], object] = {}
+        for layer in self.layers:
+            attn = layer.self_attn
+            if not attn.is_kv_group_prefill_eligible():
+                attn.kv_replica_group = None
+                continue
+            key = (id(attn.tp_group), attn.num_kv_replicas, id(attn.dcp_group))
+            if attn.kv_replica_group is not None:
+                shared_groups.setdefault(key, attn.kv_replica_group)
+                continue
+            kv_group = shared_groups.get(key)
+            if kv_group is None:
+                kv_group = get_kv_replica_group(
+                    attn.tp_group, attn.num_kv_replicas, dcp_group=attn.dcp_group
+                )
+                shared_groups[key] = kv_group
+            attn.initialize_kv_replica_group(kv_group)
+
     def forward(
         self,
         input_ids,
@@ -1296,6 +1335,10 @@ class ErgoForCausalLM(nn.Module):
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
         return cls(ErgoConfig.from_configs(hf_config, neuron_config))
+
+    def initialize_runtime_process_groups(self) -> None:
+        """Initialize Ergo runtime process groups after meta construction."""
+        self.model.initialize_runtime_process_groups()
 
     @torch.no_grad()
     def forward(

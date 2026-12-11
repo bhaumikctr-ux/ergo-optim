@@ -234,7 +234,12 @@ class ErgoAttention(nn.Module):
             and self.dcp_size > 1
             and self.sliding_window is None
         )
-
+        # Opt 5 KV-replica group, created here at model construction: eagerly, on
+        # every rank in the same layer order, after distributed init and before
+        # torch.compile / graph extraction. forward_prefill only reads it; creating
+        # a process group inside a traced forward reaches _check_group_shapes ->
+        # get_instance_family (a sysfs open()) that TorchDynamo cannot trace.
+        self.kv_replica_group = self._init_kv_replica_group()
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
         )
@@ -283,6 +288,25 @@ class ErgoAttention(nn.Module):
         set_weight_loader(self.k_norm_weight, SafetensorsWeightLoader(transform=qk_norm))
 
     # -- helpers --------------------------------------------------------------
+
+    def _init_kv_replica_group(self):
+        """Return the shared KV-replica group for the KV-group prefill, or None.
+
+        Same static conditions as ``use_kv_group`` in ``forward_prefill``. All
+        eligible layers get the one group cached by ``get_kv_replica_group``
+        (or ``dcp_group`` when it already is that group).
+        """
+        if not (
+            envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
+            and self.dcp_size == 1
+            and self.num_kv_replicas > 1
+        ):
+            return None
+        from .prefill_comm import get_kv_replica_group
+
+        return get_kv_replica_group(
+            self.tp_group, self.num_kv_replicas, dcp_group=self.dcp_group
+        )
 
     def _rope(self, position_embeddings):
         cos, sin = position_embeddings
@@ -566,6 +590,7 @@ class ErgoAttention(nn.Module):
 
         use_kv_group = (
             envs.VLLM_NEURON_ERGO_KV_GROUP_PREFILL
+            and self.kv_replica_group is not None  # built in __init__, never here
             and self.dcp_size == 1
             and self.num_kv_replicas > 1
             and tokens >= 512
@@ -623,13 +648,8 @@ class ErgoAttention(nn.Module):
             self._write_kv(k_o, v_o, slots_owned, bs)
             k = v = None
         elif use_kv_group:
-            from .prefill_comm import get_kv_replica_group
-
-            kv_group = get_kv_replica_group(
-                self.tp_group, self.num_kv_replicas, dcp_group=self.dcp_group
-            )
             q, k, v = self._project_qkv_kv_group_prefill(
-                hidden_states, cos, sin, kv_group
+                hidden_states, cos, sin, self.kv_replica_group
             )
         else:
             qkv = NF.qkv_proj(

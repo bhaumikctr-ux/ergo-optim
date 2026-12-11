@@ -116,6 +116,14 @@ def get_kv_replica_group(tp_group, num_kv_replicas: int, dcp_group=None):
     cached = _KV_REPLICA_GROUPS.get(key)
     if cached is not None:
         return cached
+    if torch.compiler.is_compiling():
+        # Creating a process group is a collective plus host I/O (the Trn2
+        # group-shape check reads sysfs); it cannot run inside a traced forward.
+        raise RuntimeError(
+            f"KV-replica group (num_kv_replicas={num_kv_replicas}) was not created "
+            "before tracing. Build it at model construction (ErgoAttention.__init__), "
+            "not in forward."
+        )
 
     ranks = list(tp_group.ranks)
     group_ranks = [
